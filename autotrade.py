@@ -48,32 +48,27 @@ class ReflectionResult(BaseModel):
 DB_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "trading_log.db")
 
 def init_db():
-    """
-    DB 초기화 및 테이블 생성
-    trading_log 테이블:
-      - 기존 매매 컬럼 + 반성 일기 컬럼(reflection, reflection_score, lessons) 추가
-    """
     conn   = sqlite3.connect(DB_PATH)
     cursor = conn.cursor()
 
     cursor.execute("""
         CREATE TABLE IF NOT EXISTS trading_log (
             id                INTEGER PRIMARY KEY AUTOINCREMENT,
-            timestamp         TEXT    NOT NULL,   -- 사이클 실행 시각 (ISO 8601)
-            decision          TEXT    NOT NULL,   -- AI 결정: buy | sell | hold
-            percentage        INTEGER NOT NULL,   -- 매수/매도 비율 0~100
-            reason            TEXT    NOT NULL,   -- AI 판단 이유 (한국어)
-            btc_balance       REAL,               -- 보유 BTC 수량
-            krw_balance       REAL,               -- 보유 원화 잔고
-            btc_avg_buy_price REAL,               -- BTC 평균 매수가
-            btc_krw_price     REAL,               -- BTC 현재가 KRW
-            reflection        TEXT,               -- AI 반성 일기 (한국어)
-            reflection_score  INTEGER,            -- 자기평가 점수 0~100
-            lessons           TEXT                -- 다음 매매에 반영할 핵심 교훈
+            timestamp         TEXT    NOT NULL,
+            decision          TEXT    NOT NULL,
+            percentage        INTEGER NOT NULL,
+            reason            TEXT    NOT NULL,
+            btc_balance       REAL,
+            krw_balance       REAL,
+            btc_avg_buy_price REAL,
+            btc_krw_price     REAL,
+            reflection        TEXT,
+            reflection_score  INTEGER,
+            lessons           TEXT
         )
     """)
 
-    # 기존 DB에 컬럼이 없을 경우 ALTER TABLE로 추가 (하위 호환)
+    # 기존 DB 하위 호환 - 컬럼 없으면 자동 추가
     existing_columns = [
         row[1] for row in cursor.execute("PRAGMA table_info(trading_log)")
     ]
@@ -101,7 +96,6 @@ def save_trading_log(
     btc_avg_buy_price: float,
     btc_krw_price:     float
 ) -> int:
-    """매매 결정 저장 후 생성된 row id 반환 (반성 일기 업데이트에 사용)"""
     conn   = sqlite3.connect(DB_PATH)
     cursor = conn.cursor()
 
@@ -123,7 +117,6 @@ def save_trading_log(
 
 
 def update_reflection(row_id: int, reflection: str, score: int, lessons: str):
-    """저장된 매매 로그에 반성 일기를 업데이트"""
     conn   = sqlite3.connect(DB_PATH)
     cursor = conn.cursor()
 
@@ -141,11 +134,6 @@ def update_reflection(row_id: int, reflection: str, score: int, lessons: str):
 
 
 def get_recent_logs_for_reflection(limit: int = 10) -> list:
-    """
-    반성 생성에 사용할 최근 매매 이력 조회
-    - 직전 사이클(현재)은 제외하고 그 이전 데이터만 가져옴
-    - 가격 변화 계산을 위해 btc_krw_price 포함
-    """
     conn   = sqlite3.connect(DB_PATH)
     cursor = conn.cursor()
 
@@ -171,10 +159,6 @@ def get_recent_logs_for_reflection(limit: int = 10) -> list:
 
 
 def get_latest_lessons() -> str:
-    """
-    가장 최근에 작성된 반성 일기의 핵심 교훈을 가져옴
-    → 다음 사이클 AI 분석 시 system prompt에 삽입
-    """
     conn   = sqlite3.connect(DB_PATH)
     cursor = conn.cursor()
 
@@ -201,7 +185,6 @@ def get_latest_lessons() -> str:
 
 
 def print_recent_logs(limit: int = 5):
-    """최근 매매 이력 + 반성 요약을 콘솔에 출력"""
     conn   = sqlite3.connect(DB_PATH)
     cursor = conn.cursor()
 
@@ -240,7 +223,6 @@ def print_recent_logs(limit: int = 5):
                 f"{((cur_price - avg_price) / avg_price * 100):+.2f}%"
                 if avg_price > 0 and btc > 0 else "N/A"
             )
-
             score_str   = f"{r_score}점" if r_score is not None else "반성 미작성"
             lessons_str = (lessons[:60] + "...") if lessons and len(lessons) > 60 else (lessons or "-")
 
@@ -256,133 +238,49 @@ def print_recent_logs(limit: int = 5):
 
 
 # ============================================================
-# AI 반성 일기 생성
+# 1. 전략 파일 저장 (URL 바꿀 때만 주석 해제 후 실행)
 # ============================================================
-def generate_reflection(
-    client:            OpenAI,
-    current_log_id:    int,
-    current_decision:  TradingDecision,
-    btc_krw_price:     float,
-    investment_status: dict,
-    fear_greed:        list,
-    news:              list
-):
-    """
-    매매 직후 AI가 과거 이력을 보고 반성 일기를 작성
-    작성된 반성은 DB에 즉시 업데이트됨
-    """
-    print("\n[REFLECTION] 반성 일기 작성 중...")
+def extract_video_id(url):
+    try:
+        parsed = urlparse(url)
+        if parsed.netloc == "youtu.be":
+            return parsed.path.lstrip("/")
+        if parsed.netloc in ("www.youtube.com", "youtube.com"):
+            if parsed.path == "/watch":
+                return parse_qs(parsed.query).get("v", [None])[0]
+            if parsed.path.startswith("/shorts/"):
+                return parsed.path.split("/shorts/")[1]
+        if len(url.strip()) == 11:
+            return url.strip()
+        return None
+    except Exception as e:
+        print(f"[URL PARSE ERROR] {e}")
+        return None
 
-    # 과거 이력 조회 (현재 포함 최근 10개)
-    recent_logs = get_recent_logs_for_reflection(limit=10)
 
-    # 현재 사이클 가격 vs 직전 사이클 가격 비교
-    price_changes = []
-    for i in range(len(recent_logs) - 1):
-        curr = recent_logs[i]
-        prev = recent_logs[i + 1]
-        if curr['btc_krw_price'] and prev['btc_krw_price']:
-            change_pct = (
-                (curr['btc_krw_price'] - prev['btc_krw_price'])
-                / prev['btc_krw_price'] * 100
-            )
-            price_changes.append({
-                "from_timestamp": prev['timestamp'],
-                "to_timestamp":   curr['timestamp'],
-                "from_price":     prev['btc_krw_price'],
-                "to_price":       curr['btc_krw_price'],
-                "change_pct":     round(change_pct, 2),
-                "decision_made":  prev['decision'],  # 해당 시점의 결정
-            })
-
-    # 반성용 컨텍스트 구성
-    reflection_context = {
-        "current_cycle": {
-            "timestamp":   datetime.now().isoformat(),
-            "decision":    current_decision.decision,
-            "percentage":  current_decision.percentage,
-            "reason":      current_decision.reason,
-            "btc_price":   btc_krw_price,
-            "krw_balance": investment_status['KRW']['balance'],
-            "btc_balance": investment_status['BTC']['balance'],
-            "avg_buy_price": investment_status['BTC']['avg_buy_price'],
-        },
-        "recent_trading_history": recent_logs,
-        "price_changes_between_cycles": price_changes,
-        "current_fear_greed": fear_greed[0] if fear_greed else {},
-        "current_news": news
-    }
-
-    reflection_prompt = """당신은 비트코인 자동매매 AI입니다. 방금 매매 결정을 내렸고, 이제 과거 매매 이력을 돌아보며 깊이 반성하는 시간입니다.
-
-## 반성 일기 작성 지침
-
-아래 데이터를 분석하여 다음 항목을 포함한 반성 일기를 작성하세요:
-
-1. **이번 결정 평가**: 방금 내린 결정(buy/sell/hold)이 적절했는지, 그 근거가 충분했는지
-2. **과거 결정 복기**: 이전 사이클들의 결정 이후 실제 가격이 어떻게 움직였는지 분석
-3. **잘한 점**: 올바른 판단을 내린 순간이 있었다면 구체적으로
-4. **잘못한 점**: 놓쳤던 신호, 과도했던 판단, 아쉬운 타이밍
-5. **개선 방향**: 다음 매매에서 반드시 반영해야 할 구체적인 전략 변화
-
-## 출력 형식
-- reflection: 위 5가지 항목을 포함한 구체적이고 솔직한 반성 일기 (500자 이상)
-- score: 이번 사이클 전반적인 자기평가 점수 (0~100점)
-  * 100점: 완벽한 분석과 타이밍
-  * 70점: 대체로 좋은 판단이나 일부 아쉬움
-  * 50점: 보통, 개선 여지 많음
-  * 30점 이하: 명백히 잘못된 판단
-- lessons: 다음 매매에 반드시 반영할 핵심 교훈 3가지 (번호 목록으로, 간결하게)
-
-## 분석할 데이터
-{context}
-""".format(context=json.dumps(reflection_context, ensure_ascii=False, indent=2))
+def save_strategy(youtube_url: str):
+    video_id = extract_video_id(youtube_url)
+    if not video_id:
+        print(f"[ERROR] 유효하지 않은 URL: {youtube_url}")
+        return
 
     try:
-        completion = client.beta.chat.completions.parse(
-            model="gpt-4o",
-            messages=[
-                {
-                    "role": "system",
-                    "content": "당신은 비트코인 자동매매 AI로, 과거 매매 이력을 분석해 스스로 반성하고 개선점을 찾는 역할을 합니다. 솔직하고 구체적으로 작성하세요."
-                },
-                {
-                    "role": "user",
-                    "content": reflection_prompt
-                }
-            ],
-            response_format=ReflectionResult,
-            max_completion_tokens=2000
+        ytt_api   = YouTubeTranscriptApi()
+        fetched   = ytt_api.fetch(video_id, languages=['ko', 'en'])
+        full_text = " ".join([s.text for s in fetched])
+
+        strategy_path = os.path.join(
+            os.path.dirname(os.path.abspath(__file__)), "strategy.txt"
         )
-
-        message = completion.choices[0].message
-
-        if message.refusal:
-            print(f"[REFLECTION REFUSAL] {message.refusal}")
-            return
-
-        result: ReflectionResult = message.parsed
-
-        # DB에 반성 일기 업데이트
-        update_reflection(
-            row_id     = current_log_id,
-            reflection = result.reflection,
-            score      = result.score,
-            lessons    = result.lessons
-        )
-
-        print(f"\n{'─' * 60}")
-        print(f"[REFLECTION] 자기평가 점수: {result.score}점")
-        print(f"[REFLECTION] 핵심 교훈:\n{result.lessons}")
-        print(f"[REFLECTION] 반성 일기 (요약):\n{result.reflection[:200]}...")
-        print(f"{'─' * 60}\n")
-
+        with open(strategy_path, "w", encoding="utf-8") as f:
+            f.write(full_text)
+        print(f"[FILE] 저장 완료 → strategy.txt ({len(full_text)}자)")
     except Exception as e:
-        print(f"[REFLECTION ERROR] {e}")
+        print(f"[SAVE STRATEGY ERROR] {e}")
 
 
 # ============================================================
-# 1. 업비트 차트 캡쳐 (Selenium)
+# 2. 업비트 차트 캡쳐 (Selenium)
 # ============================================================
 def capture_upbit_chart():
     options = Options()
@@ -391,6 +289,10 @@ def capture_upbit_chart():
     options.add_argument("--disable-dev-shm-usage")
     options.add_argument("--window-size=1920,1080")
     options.add_argument("--disable-gpu")
+    options.add_argument("--remote-debugging-port=9222")
+    options.add_argument("--disable-extensions")
+    options.add_argument("--disable-software-rasterizer")
+    options.binary_location = "/usr/bin/google-chrome"
 
     driver = webdriver.Chrome(
         service=Service(ChromeDriverManager().install()), options=options
@@ -401,6 +303,7 @@ def capture_upbit_chart():
         url = "https://upbit.com/full_chart?code=CRIX.UPBIT.KRW-BTC"
         print(f"[CHART] 페이지 접속 중: {url}")
         driver.get(url)
+        print("[CHART] 차트 로딩 대기 중 (5초)...")
         time.sleep(5)
 
         menu_button = WebDriverWait(driver, 10).until(
@@ -433,7 +336,9 @@ def capture_upbit_chart():
         print("[CHART] 지표 추가 완료!")
         time.sleep(2)
 
-        filename = os.path.join(os.path.dirname(os.path.abspath(__file__)), "upbit_btc_chart.png")
+        filename = os.path.join(
+            os.path.dirname(os.path.abspath(__file__)), "upbit_btc_chart.png"
+        )
         driver.save_screenshot(filename)
         print(f"[CHART] 캡쳐 완료 → {filename}")
         return filename
@@ -446,7 +351,7 @@ def capture_upbit_chart():
 
 
 # ============================================================
-# 2. 투자 현황 조회
+# 3. 투자 현황 조회
 # ============================================================
 def get_investment_status(upbit):
     try:
@@ -485,7 +390,7 @@ def get_investment_status(upbit):
 
 
 # ============================================================
-# 3. 호가 데이터 조회
+# 4. 호가 데이터 조회
 # ============================================================
 def get_orderbook_data():
     try:
@@ -509,7 +414,7 @@ def get_orderbook_data():
 
 
 # ============================================================
-# 4. 보조지표 추가
+# 5. 보조지표 추가
 # ============================================================
 def add_indicators(df):
     df = dropna(df)
@@ -544,7 +449,7 @@ def add_indicators(df):
 
 
 # ============================================================
-# 5. 차트 데이터 조회
+# 6. 차트 데이터 조회
 # ============================================================
 def get_chart_data():
     try:
@@ -567,7 +472,7 @@ def get_chart_data():
 
 
 # ============================================================
-# 6. 공포/탐욕 지수 조회
+# 7. 공포/탐욕 지수 조회
 # ============================================================
 def get_fear_and_greed_index(limit=30):
     try:
@@ -588,19 +493,23 @@ def get_fear_and_greed_index(limit=30):
 
 
 # ============================================================
-# 7. 비트코인 뉴스 조회 (SerpAPI)
+# 8. 비트코인 뉴스 조회 (SerpAPI)
 # ============================================================
 def get_bitcoin_news(num_results=5):
     serpapi_key = os.getenv("SERPAPI_API_KEY")
     if not serpapi_key:
+        print("[NEWS] SERPAPI_API_KEY not found")
         return []
 
     try:
         response = requests.get(
             "https://serpapi.com/search.json",
             params={
-                "engine": "google_news", "q": "bitcoin OR BTC",
-                "gl": "us", "hl": "en", "api_key": serpapi_key
+                "engine":  "google_news",
+                "q":       "bitcoin OR BTC",
+                "gl":      "us",
+                "hl":      "en",
+                "api_key": serpapi_key
             },
             timeout=15
         )
@@ -618,46 +527,116 @@ def get_bitcoin_news(num_results=5):
 
 
 # ============================================================
-# 8. 유튜브 URL → video ID 추출
+# 9. AI 반성 일기 생성
 # ============================================================
-def extract_video_id(url):
+def generate_reflection(
+    client:            OpenAI,
+    current_log_id:    int,
+    current_decision:  TradingDecision,
+    btc_krw_price:     float,
+    investment_status: dict,
+    fear_greed:        list,
+    news:              list
+):
+    print("\n[REFLECTION] 반성 일기 작성 중...")
+
+    recent_logs  = get_recent_logs_for_reflection(limit=10)
+
+    price_changes = []
+    for i in range(len(recent_logs) - 1):
+        curr = recent_logs[i]
+        prev = recent_logs[i + 1]
+        if curr['btc_krw_price'] and prev['btc_krw_price']:
+            change_pct = (
+                (curr['btc_krw_price'] - prev['btc_krw_price'])
+                / prev['btc_krw_price'] * 100
+            )
+            price_changes.append({
+                "from_timestamp": prev['timestamp'],
+                "to_timestamp":   curr['timestamp'],
+                "from_price":     prev['btc_krw_price'],
+                "to_price":       curr['btc_krw_price'],
+                "change_pct":     round(change_pct, 2),
+                "decision_made":  prev['decision'],
+            })
+
+    reflection_context = {
+        "current_cycle": {
+            "timestamp":     datetime.now().isoformat(),
+            "decision":      current_decision.decision,
+            "percentage":    current_decision.percentage,
+            "reason":        current_decision.reason,
+            "btc_price":     btc_krw_price,
+            "krw_balance":   investment_status['KRW']['balance'],
+            "btc_balance":   investment_status['BTC']['balance'],
+            "avg_buy_price": investment_status['BTC']['avg_buy_price'],
+        },
+        "recent_trading_history":       recent_logs,
+        "price_changes_between_cycles": price_changes,
+        "current_fear_greed":           fear_greed[0] if fear_greed else {},
+        "current_news":                 news
+    }
+
+    reflection_prompt = """당신은 비트코인 자동매매 AI입니다. 방금 매매 결정을 내렸고, 이제 과거 매매 이력을 돌아보며 깊이 반성하는 시간입니다.
+
+## 반성 일기 작성 지침
+아래 데이터를 분석하여 다음 항목을 포함한 반성 일기를 작성하세요:
+
+1. **이번 결정 평가**: 방금 내린 결정(buy/sell/hold)이 적절했는지
+2. **과거 결정 복기**: 이전 사이클들의 결정 이후 실제 가격이 어떻게 움직였는지
+3. **잘한 점**: 올바른 판단을 내린 순간
+4. **잘못한 점**: 놓쳤던 신호, 과도했던 판단, 아쉬운 타이밍
+5. **개선 방향**: 다음 매매에서 반드시 반영해야 할 구체적인 전략 변화
+
+## 출력 형식
+- reflection : 위 5가지 항목을 포함한 구체적이고 솔직한 반성 일기 (500자 이상)
+- score      : 이번 사이클 자기평가 점수 (0~100점)
+- lessons    : 다음 매매에 반드시 반영할 핵심 교훈 3가지 (번호 목록)
+
+## 분석할 데이터
+{context}
+""".format(context=json.dumps(reflection_context, ensure_ascii=False, indent=2))
+
     try:
-        parsed = urlparse(url)
-        if parsed.netloc == "youtu.be":
-            return parsed.path.lstrip("/")
-        if parsed.netloc in ("www.youtube.com", "youtube.com"):
-            if parsed.path == "/watch":
-                return parse_qs(parsed.query).get("v", [None])[0]
-            if parsed.path.startswith("/shorts/"):
-                return parsed.path.split("/shorts/")[1]
-        if len(url.strip()) == 11:
-            return url.strip()
-        return None
+        completion = client.beta.chat.completions.parse(
+            model="gpt-4o",
+            messages=[
+                {
+                    "role": "system",
+                    "content": "당신은 비트코인 자동매매 AI로, 과거 매매 이력을 분석해 스스로 반성하고 개선점을 찾는 역할을 합니다. 솔직하고 구체적으로 작성하세요."
+                },
+                {
+                    "role": "user",
+                    "content": reflection_prompt
+                }
+            ],
+            response_format=ReflectionResult,
+            max_completion_tokens=2000
+        )
+
+        message = completion.choices[0].message
+
+        if message.refusal:
+            print(f"[REFLECTION REFUSAL] {message.refusal}")
+            return
+
+        result: ReflectionResult = message.parsed
+
+        update_reflection(
+            row_id     = current_log_id,
+            reflection = result.reflection,
+            score      = result.score,
+            lessons    = result.lessons
+        )
+
+        print(f"\n{'─' * 60}")
+        print(f"[REFLECTION] 자기평가 점수: {result.score}점")
+        print(f"[REFLECTION] 핵심 교훈:\n{result.lessons}")
+        print(f"[REFLECTION] 반성 일기 (요약):\n{result.reflection[:200]}...")
+        print(f"{'─' * 60}\n")
+
     except Exception as e:
-        print(f"[URL PARSE ERROR] {e}")
-        return None
-
-
-# ============================================================
-# 9. 유튜브 자막 추출
-# ============================================================
-def get_youtube_transcript(video_ids, languages=['ko', 'en']):
-    if isinstance(video_ids, str):
-        video_ids = [video_ids]
-
-    ytt_api = YouTubeTranscriptApi()
-    results = []
-    for video_id in video_ids:
-        try:
-            fetched   = ytt_api.fetch(video_id, languages=languages)
-            full_text = " ".join([s.text for s in fetched])
-            if len(full_text) > 3000:
-                full_text = full_text[:3000] + "... (truncated)"
-            results.append({"video_id": video_id, "transcript": full_text})
-        except Exception as e:
-            print(f"[YOUTUBE ERROR] video_id: {video_id} → {e}")
-            results.append({"video_id": video_id, "transcript": None})
-    return results
+        print(f"[REFLECTION ERROR] {e}")
 
 
 # ============================================================
@@ -681,6 +660,7 @@ def ai_trading():
 
     print("[3] 호가 데이터 조회 중...")
     orderbook_data = get_orderbook_data()
+    print(json.dumps(orderbook_data, indent=2, ensure_ascii=False))
 
     print("[4] 차트 데이터 조회 중...")
     chart_data = get_chart_data()
@@ -693,18 +673,20 @@ def ai_trading():
     for i, n in enumerate(news, 1):
         print(f"  [{i}] {n['title']} ({n['date']})")
 
-    print("[7] 유튜브 자막 추출 중...")
-    youtube_urls      = ["https://www.youtube.com/watch?v=3XbtEX3jUv4"]
-    youtube_video_ids = [
-        vid for url in youtube_urls
-        if (vid := extract_video_id(url)) is not None
-    ]
-    youtube_transcripts = get_youtube_transcript(youtube_video_ids, languages=['ko', 'en'])
-    wonyotti_transcript = (
-        youtube_transcripts[0].get("transcript")
-        if youtube_transcripts and youtube_transcripts[0].get("transcript")
-        else "Transcript not available."
+    print("[7] 전략 파일 로딩 중...")
+    strategy_path = os.path.join(
+        os.path.dirname(os.path.abspath(__file__)), "strategy.txt"
     )
+    try:
+        with open(strategy_path, "r", encoding="utf-8") as f:
+            wonyotti_transcript = f.read()
+        print(f"[FILE] 전략 파일 로딩 완료 ({len(wonyotti_transcript)}자)")
+    except FileNotFoundError:
+        print(f"[FILE WARNING] strategy.txt 없음 → {strategy_path}")
+        wonyotti_transcript = "Transcript not available. Use general Wonyotti principles only."
+    except Exception as e:
+        print(f"[FILE ERROR] {e}")
+        wonyotti_transcript = "Transcript not available. Use general Wonyotti principles only."
 
     print("[BTC] 현재가 조회 중...")
     btc_krw_price: float = pyupbit.get_current_price("KRW-BTC") or 0.0
@@ -714,7 +696,7 @@ def ai_trading():
     btc_balance       = investment_status['BTC']['balance']
     btc_avg_buy_price = investment_status['BTC']['avg_buy_price']
 
-    # ── 과거 교훈 조회 → system prompt에 삽입 ─────────────────
+    # ── 과거 교훈 조회 ─────────────────────────────────────────
     print("[DB] 과거 교훈 조회 중...")
     latest_lessons = get_latest_lessons()
     print(f"[DB] 교훈 조회 완료:\n{latest_lessons[:100]}...")
@@ -780,7 +762,10 @@ make a trading decision AS IF you were Wonyotti himself.
     if base64_image:
         user_content.append({
             "type": "image_url",
-            "image_url": {"url": f"data:image/png;base64,{base64_image}", "detail": "high"}
+            "image_url": {
+                "url":    f"data:image/png;base64,{base64_image}",
+                "detail": "high"
+            }
         })
 
     completion = client.beta.chat.completions.parse(
@@ -848,7 +833,7 @@ make a trading decision AS IF you were Wonyotti himself.
     else:
         print(f"[HOLD] {reason}")
 
-    # ── DB 저장 (매매 실행 후) ─────────────────────────────────
+    # ── DB 저장 ────────────────────────────────────────────────
     row_id = save_trading_log(
         timestamp         = cycle_timestamp,
         decision          = decision,
@@ -860,7 +845,7 @@ make a trading decision AS IF you were Wonyotti himself.
         btc_krw_price     = btc_krw_price
     )
 
-    # ── 반성 일기 생성 (매매 저장 후 즉시) ────────────────────
+    # ── 반성 일기 생성 ─────────────────────────────────────────
     generate_reflection(
         client            = client,
         current_log_id    = row_id,
@@ -879,6 +864,10 @@ make a trading decision AS IF you were Wonyotti himself.
 # ============================================================
 # 11. 메인 루프
 # ============================================================
+
+# ← 유튜브 URL 바꿀 때만 주석 해제 후 실행, 완료되면 다시 주석
+# save_strategy("https://www.youtube.com/watch?v=3XbtEX3jUv4")
+
 init_db()
 ai_trading()
 
