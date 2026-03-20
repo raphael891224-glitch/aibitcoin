@@ -1,0 +1,15 @@
+# 자동매매 봇 (autotrade.py)
+pyupbit
+pandas
+requests
+python-dotenv
+openai
+selenium
+webdriver-manager
+youtube-transcript-api
+pydantic
+ta
+
+# 대시보드 (dashboard.py)
+streamlit
+plotly
